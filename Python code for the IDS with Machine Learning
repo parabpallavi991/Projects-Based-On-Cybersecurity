@@ -1,0 +1,165 @@
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.svm import SVC
+from sklearn.metrics import classification_report, confusion_matrix, accuracy_score
+import joblib
+
+# Step 1: Extract malicious IP addresses
+def get_malicious_ips(df):
+    """Extract unique source IP addresses from flows labeled as malicious."""
+    malicious_df = df[df['label'] == 'Web_Brute_Force']
+    malicious_ips = malicious_df['src_ip'].unique().tolist()
+    print(f"Found {len(malicious_ips)} unique malicious source IPs: {malicious_ips}")
+    return malicious_ips
+
+# Step 2: Load the CSV data
+def load_data(csv_file='web_brute_force.csv'):
+    df = pd.read_csv(csv_file)
+    print(f"Loaded {len(df)} rows from {csv_file}")
+    return df
+
+# Step 3: Preprocess the data
+def preprocess_data(df):
+    # Drop identifier columns (except src_ip for tracking, drop later if needed)
+    drop_cols = ['flow_id', 'timestamp', 'dst_ip', 'src_port', 'dst_port']
+    df = df.drop(columns=[col for col in drop_cols if col in df.columns])
+    
+    # Encode categorical columns
+    if 'protocol' in df.columns:
+        df['protocol'] = df['protocol'].map({'TCP': 1})  # All are TCP
+    
+    # Handle inf/nan values
+    df.replace([np.inf, -np.inf], np.nan, inplace=True)
+    df.fillna(0, inplace=True)
+    
+    # Separate features and labels
+    if 'label' in df.columns:
+        X = df.drop(['label', 'src_ip'], axis=1)  # Drop src_ip for ML
+        y = df['label'].map({'Web_Brute_Force': 1})  # 1 for malicious
+    else:
+        raise ValueError("Label column not found in CSV.")
+    
+    return X, y, df['src_ip']
+
+# Step 4: Generate synthetic benign data
+def generate_synthetic_benign(X_malicious, num_samples=None):
+    if num_samples is None:
+        num_samples = len(X_malicious)
+    
+    # Create copy and modify for benign traffic
+    X_benign = X_malicious.copy()
+    
+    # Simulate benign: longer duration, more packets, balanced fwd/bwd, lower rates
+    X_benign['duration'] = np.random.uniform(10, 120, num_samples)
+    X_benign['packets_count'] = np.random.randint(20, 200, num_samples)
+    X_benign['fwd_packets_count'] = X_benign['packets_count'] // 2
+    X_benign['bwd_packets_count'] = X_benign['packets_count'] - X_benign['fwd_packets_count']
+    X_benign['total_payload_bytes'] = np.random.randint(5000, 50000, num_samples)
+    X_benign['fwd_total_payload_bytes'] = X_benign['total_payload_bytes'] // 2
+    X_benign['bwd_total_payload_bytes'] = X_benign['total_payload_bytes'] - X_benign['fwd_total_payload_bytes']
+    X_benign['packets_rate'] = np.random.uniform(1, 10, num_samples)
+    X_benign['bytes_rate'] = np.random.uniform(1000, 10000, num_samples)
+    
+    # Adjust flags and stats
+    if 'rst_flag_counts' in X_benign.columns:
+        X_benign['rst_flag_counts'] = np.random.randint(0, 1, num_samples)
+    if 'syn_flag_counts' in X_benign.columns:
+        X_benign['syn_flag_counts'] = np.random.randint(1, 3, num_samples)
+    
+    for col in X_benign.columns:
+        if 'std' in col or 'variance' in col:
+            X_benign[col] = X_benign[col] * 0.5
+        if 'min' in col:
+            X_benign[col] = np.maximum(X_benign[col], 10)
+        if 'rate' in col and 'packets_rate' not in col:
+            X_benign[col] *= 0.5
+    
+    y_benign = np.zeros(num_samples)  # 0 for benign
+    src_ip_benign = ['192.168.1.100'] * num_samples  # Dummy IP for benign
+    
+    print(f"Generated {num_samples} synthetic benign samples")
+    return X_benign, y_benign, src_ip_benign
+
+# Step 5: Train and evaluate models
+def train_evaluate(X, y, src_ip):
+    # Scale features
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+    
+    # Split data
+    X_train, X_test, y_train, y_test, ip_train, ip_test = train_test_split(
+        X_scaled, y, src_ip, test_size=0.3, random_state=42
+    )
+    
+    models = {
+        'RandomForest': RandomForestClassifier(n_estimators=100, random_state=42),
+        'DecisionTree': DecisionTreeClassifier(random_state=42),
+        'SVM': SVC(random_state=42, probability=True)
+    }
+    
+    results = {}
+    for name, model in models.items():
+        model.fit(X_train, y_train)
+        y_pred = model.predict(X_test)
+        acc = accuracy_score(y_test, y_pred)
+        print(f"{name} Accuracy: {acc:.4f}")
+        print(classification_report(y_test, y_pred, target_names=['Benign', 'Malicious']))
+        print(confusion_matrix(y_test, y_pred))
+        
+        # Print IPs for predicted malicious flows
+        malicious_indices = np.where(y_pred == 1)[0]
+        malicious_ips = ip_test.iloc[malicious_indices].unique().tolist()
+        print(f"Malicious IPs detected by {name}: {malicious_ips}")
+        
+        results[name] = model
+    
+    # Save the best model (RandomForest)
+    joblib.dump(models['RandomForest'], 'ids_model.pkl')
+    joblib.dump(scaler, 'scaler.pkl')
+    print("Best model (RandomForest) and scaler saved as 'ids_model.pkl' and 'scaler.pkl'")
+    
+    return results
+
+# Step 6: Predict on new data
+def predict_new_flow(new_data_dict, model_path='ids_model.pkl', scaler_path='scaler.pkl'):
+    model = joblib.load(model_path)
+    scaler = joblib.load(scaler_path)
+    
+    # Convert dict to DataFrame, ensure feature alignment
+    new_df = pd.DataFrame([new_data_dict])
+    new_scaled = scaler.transform(new_df)
+    prediction = model.predict(new_scaled)
+    prob = model.predict_proba(new_scaled)[:, 1] if hasattr(model, 'predict_proba') else None
+    
+    return 'Malicious' if prediction[0] == 1 else 'Benign', prob[0] if prob is not None else None
+
+# Main execution
+if __name__ == "__main__":
+    # Load data
+    df = load_data()
+    
+    # Step 1: Extract malicious IPs from raw data
+    malicious_ips = get_malicious_ips(df)
+    
+    # Step 2: Preprocess data
+    X_mal, y_mal, src_ip_mal = preprocess_data(df)
+    
+    # Step 3: Generate synthetic benign data
+    X_ben, y_ben, src_ip_ben = generate_synthetic_benign(X_mal)
+    
+    # Step 4: Combine malicious and benign data
+    X = pd.concat([X_mal, X_ben], ignore_index=True)
+    y = np.concatenate([y_mal, y_ben])
+    src_ip = pd.concat([src_ip_mal, pd.Series(src_ip_ben)], ignore_index=True)
+    
+    # Step 5: Train and evaluate models
+    models = train_evaluate(X, y, src_ip)
+    
+    # Step 6: Example prediction
+    sample_flow = X.iloc[0].to_dict()
+    pred, prob = predict_new_flow(sample_flow)
+    print(f"Sample Prediction: {pred} (Probability: {prob:.4f})")
